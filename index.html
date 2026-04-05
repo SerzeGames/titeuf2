@@ -1,0 +1,1019 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Titeuf - Ze Gag Machine</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #000; }
+canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+    image-rendering: pixelated;
+    cursor: none;
+}
+#loading {
+    position: fixed; inset: 0;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: #1a0a2e;
+    color: #ffd700;
+    font-family: 'Comic Sans MS', cursive;
+    font-size: 28px;
+    z-index: 100;
+    transition: opacity 0.5s;
+}
+#loading .bar-bg {
+    width: 300px; height: 20px;
+    background: #2a1a3e; border-radius: 10px;
+    margin-top: 20px; overflow: hidden;
+}
+#loading .bar-fill {
+    width: 0%; height: 100%;
+    background: linear-gradient(90deg, #ff6b35, #ffd700);
+    border-radius: 10px;
+    transition: width 0.3s;
+}
+</style>
+</head>
+<body>
+<div id="loading">
+    <div>Chargement de Titeuf...</div>
+    <div class="bar-bg"><div class="bar-fill" id="loadBar"></div></div>
+</div>
+<canvas id="game"></canvas>
+<script>
+(() => {
+    'use strict';
+
+    // ========== CONFIG ==========
+    const CONFIG = {
+        // Map (drawn at half scale in world space)
+        MAP_SCALE: 0.5,
+        MAP_W: 1536 * 0.5,  // 768
+        MAP_H: 1024 * 0.5,  // 512
+        // Sprite sheets: all 256x128, grid 4 cols x 2 rows, cells 64x64
+        SPRITE_COLS: 4,
+        SPRITE_CELL_W: 64,
+        SPRITE_CELL_H: 64,
+        // Player
+        PLAYER_SCALE: 1.8,
+        PLAYER_SPEED: 4.0,
+        ANIM_SPEED: 0.13,
+        // Camera
+        CAMERA_ZOOM: 3.4,
+        CAMERA_LERP: 0.08,
+        // Collision
+        PLAYER_HITBOX: { w: 45, h: 20, offsetY: 18 },
+    };
+
+    const S = CONFIG.MAP_SCALE;
+    const P_RENDER_W = CONFIG.SPRITE_CELL_W * CONFIG.PLAYER_SCALE;
+    const P_RENDER_H = CONFIG.SPRITE_CELL_H * CONFIG.PLAYER_SCALE;
+
+    // ========== COLLISION RECTS ==========
+    const COLLIDERS = [
+        { x: 0, y: 0, w: CONFIG.MAP_W, h: 80 },
+        { x: 0, y: 0, w: 5, h: CONFIG.MAP_H },
+        { x: CONFIG.MAP_W - 5, y: 0, w: 5, h: CONFIG.MAP_H },
+        { x: 0, y: CONFIG.MAP_H - 5, w: CONFIG.MAP_W, h: 5 },
+        { x: 36, y: 55, w: 78, h: 40 },
+        { x: 545, y: 55, w: 78, h: 40 },
+        { x: 650, y: 55, w: 78, h: 40 },
+        { x: 320, y: 105, w: 100, h: 55 },
+        { x: 115, y: 175, w: 130, h: 60 },
+        { x: 500, y: 175, w: 145, h: 60 },
+        { x: 100, y: 350, w: 165, h: 60 },
+        { x: 480, y: 350, w: 165, h: 60 },
+    ];
+
+    // Frame counts per animation (idle = 5, running = 8)
+    const ANIM_FRAMES = {
+        idle: 5,
+        idle_down: 5,
+        idle_up: 5,
+        idle_diag_haut: 5,
+        idle_diag_bas: 5,
+        run: 8,
+        run_down: 8,
+        run_up: 8,
+        diag: 8,
+        diag_bas: 8,
+    };
+
+    // ========== STATE ==========
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const keys = {};
+    const player = {
+        x: 350, y: 280,
+        facingLeft: true,
+        frame: 0,
+        animTimer: 0,
+        moving: false,
+        currentAnim: 'idle',
+        lastDirection: 'side', // 'side', 'down', 'up'
+    };
+    const camera = { x: 350, y: 280 };
+
+    // ========== ITEMS ==========
+    const worldItems = [
+        { id: 'voiture', sprite: 'item_voiture', x: 450, y: 300, size: 38, picked: false },
+    ];
+    const inventory = {
+        item: null,           // current held item id
+        showAnim: 0,          // slide-up animation progress (0 to 1)
+        showAnimActive: false,
+    };
+    // Thrown items in flight
+    const thrownItems = [];
+
+    // ========== NPCs ==========
+    const npcs = [
+        {
+            name: 'maitresse',
+            x: 385, y: 170,
+            spawnX: 385, spawnY: 170,
+            // Sprites
+            sprites: {
+                idle: 'maitresse_idle',
+                walk_h: 'maitresse_walk_h',
+                walk_down: 'maitresse_walk_down',
+                walk_up: 'maitresse_walk_up',
+            },
+            currentSprite: 'maitresse_idle',
+            cols: 4,
+            idleFrames: 8,
+            walkFrames: 6,
+            totalFrames: 8,
+            cellW: 64,
+            cellH: 64,
+            scale: 1.8,
+            fps: 6,
+            frame: 0,
+            animTimer: 0,
+            facingLeft: true,
+            offsetY: 20,
+            // Patrol system
+            speed: 1.2,
+            hitbox: { w: 30, h: 14, offsetY: 12 },
+            // Patrol waypoints (the route she walks)
+            patrol: [
+                { x: 385, y: 170, wait: 180 },  // spawn: idle near desk
+                { x: 385, y: 250 },              // down to middle corridor
+                { x: 660, y: 250 },              // right past tables
+                { x: 660, y: 470 },              // down to bottom right
+                { x: 50, y: 470 },               // across bottom
+                { x: 50, y: 98 },                // up left side to top
+                { x: 300, y: 98 },               // right along top
+                { x: 300, y: 170 },              // down left of desk
+                { x: 385, y: 170, wait: 180 },   // back to spawn
+            ],
+            patrolIndex: 0,
+            waitTimer: 180,
+            state: 'idle',
+            // Vigilance
+            vigilance: 'calm',      // 'calm' or 'alert'
+            vigilanceRadius: 80,    // distance to trigger alert
+        },
+        {
+            name: 'manu',
+            x: 280, y: 300,
+            currentSprite: 'manu_idle',
+            cols: 4,
+            totalFrames: 5,
+            cellW: 64,
+            cellH: 64,
+            scale: 1.4,
+            fps: 5,
+            frame: 0,
+            animTimer: 0,
+            facingLeft: false,
+            offsetY: 20,
+        },
+    ];
+
+    let images = {};
+    let lastTime = 0;
+
+    // ========== LOADING ==========
+    function loadImages() {
+        return new Promise((resolve) => {
+            const sources = {
+                map: 'images/salle_classe.png',
+                idle: 'images/titeuf_regarde_droite_gauche.png',
+                idle_down: 'images/titeuf_regarde_bas.png',
+                idle_up: 'images/titeuf_regarde_haut.png',
+                idle_diag_haut: 'images/titeuf_regarde_diag_haut.png',
+                idle_diag_bas: 'images/titeuf_regarde_diag_bas.png',
+                run: 'images/titeuf_court_horizontale.png',
+                diag: 'images/titeuf_court_diag.png',
+                diag_bas: 'images/titeuf_court_diag_bas.png',
+                run_down: 'images/titeuf_court_bas.png',
+                run_up: 'images/titeuf_court_haut.png',
+                maitresse_idle: 'images/maitresse_idle.png',
+                maitresse_walk_h: 'images/maitresse_marche_horizontal.png',
+                maitresse_walk_down: 'images/maitresse_marche_bas.png',
+                maitresse_walk_up: 'images/maitresse_marche_haut.png',
+                hud_tete: 'images/titeuf_tete.png',
+                hud_vie: 'images/point_de_vie.png',
+                hud_coupe: 'images/coupe.png',
+                manu_idle: 'images/manu_regarde_droite_gauche.png',
+                item_voiture: 'images/voiture.png',
+            };
+            const total = Object.keys(sources).length;
+            let count = 0;
+            const bar = document.getElementById('loadBar');
+
+            for (const [key, src] of Object.entries(sources)) {
+                const img = new Image();
+                img.onload = () => {
+                    count++;
+                    bar.style.width = (count / total * 100) + '%';
+                    if (count === total) {
+                        setTimeout(() => {
+                            document.getElementById('loading').style.opacity = '0';
+                            setTimeout(() => {
+                                document.getElementById('loading').style.display = 'none';
+                                resolve();
+                            }, 500);
+                        }, 300);
+                    }
+                };
+                img.src = src;
+                images[key] = img;
+            }
+        });
+    }
+
+    // ========== INPUT ==========
+    window.addEventListener('keydown', (e) => {
+        if (e.code === 'F11' || e.code === 'F12' || e.code === 'F5') return;
+        keys[e.code] = true;
+        e.preventDefault();
+    });
+    window.addEventListener('keyup', (e) => {
+        if (e.code === 'F11' || e.code === 'F12' || e.code === 'F5') return;
+        keys[e.code] = false;
+        e.preventDefault();
+    });
+
+    // Gamepad state
+    const gamepad = { lx: 0, ly: 0, dpad: { up: false, down: false, left: false, right: false }, a: false, aPrev: false };
+    const DEADZONE = 0.25;
+
+    function pollGamepad() {
+        const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+        for (const gp of gps) {
+            if (!gp) continue;
+            // Left stick: axes 0 (X) and 1 (Y)
+            let lx = gp.axes[0] || 0;
+            let ly = gp.axes[1] || 0;
+            if (Math.abs(lx) < DEADZONE) lx = 0;
+            if (Math.abs(ly) < DEADZONE) ly = 0;
+            gamepad.lx = lx;
+            gamepad.ly = ly;
+            // D-pad: buttons 12=up, 13=down, 14=left, 15=right
+            gamepad.dpad.up = gp.buttons[12] && gp.buttons[12].pressed;
+            gamepad.dpad.down = gp.buttons[13] && gp.buttons[13].pressed;
+            gamepad.dpad.left = gp.buttons[14] && gp.buttons[14].pressed;
+            gamepad.dpad.right = gp.buttons[15] && gp.buttons[15].pressed;
+            // A button (Xbox: button 0)
+            gamepad.aPrev = gamepad.a;
+            gamepad.a = gp.buttons[0] && gp.buttons[0].pressed;
+            return;
+        }
+        gamepad.lx = 0;
+        gamepad.ly = 0;
+        gamepad.dpad.up = gamepad.dpad.down = gamepad.dpad.left = gamepad.dpad.right = false;
+    }
+
+    function getInput() {
+        pollGamepad();
+        let dx = 0, dy = 0;
+        // Keyboard
+        if (keys['ArrowLeft'] || keys['KeyQ']) dx -= 1;
+        if (keys['ArrowRight'] || keys['KeyD']) dx += 1;
+        if (keys['ArrowUp'] || keys['KeyZ']) dy -= 1;
+        if (keys['ArrowDown'] || keys['KeyS']) dy += 1;
+        // D-pad
+        if (gamepad.dpad.left) dx -= 1;
+        if (gamepad.dpad.right) dx += 1;
+        if (gamepad.dpad.up) dy -= 1;
+        if (gamepad.dpad.down) dy += 1;
+        // Clamp
+        dx = Math.max(-1, Math.min(1, dx));
+        dy = Math.max(-1, Math.min(1, dy));
+        // Stick override if active
+        if (gamepad.lx !== 0 || gamepad.ly !== 0) {
+            dx = gamepad.lx;
+            dy = gamepad.ly;
+        }
+        // Normalize keyboard/dpad diagonal (stick is already analog)
+        if (gamepad.lx === 0 && gamepad.ly === 0 && dx !== 0 && dy !== 0) {
+            const inv = 1 / Math.SQRT2;
+            dx *= inv; dy *= inv;
+        }
+        return { dx, dy };
+    }
+
+    function getRawInput() {
+        let dx = (keys['ArrowLeft'] || keys['KeyQ'] ? -1 : 0) + (keys['ArrowRight'] || keys['KeyD'] ? 1 : 0);
+        let dy = (keys['ArrowUp'] || keys['KeyZ'] ? -1 : 0) + (keys['ArrowDown'] || keys['KeyS'] ? 1 : 0);
+        // D-pad raw
+        if (gamepad.dpad.left) dx -= 1;
+        if (gamepad.dpad.right) dx += 1;
+        if (gamepad.dpad.up) dy -= 1;
+        if (gamepad.dpad.down) dy += 1;
+        dx = Math.max(-1, Math.min(1, dx));
+        dy = Math.max(-1, Math.min(1, dy));
+        // Stick raw direction override
+        if (gamepad.lx !== 0 || gamepad.ly !== 0) {
+            dx = gamepad.lx > 0 ? 1 : gamepad.lx < 0 ? -1 : 0;
+            dy = gamepad.ly > 0 ? 1 : gamepad.ly < 0 ? -1 : 0;
+        }
+        return { dx, dy };
+    }
+
+    // ========== COLLISION ==========
+    function playerHitbox(px, py) {
+        return {
+            x: px - CONFIG.PLAYER_HITBOX.w / 2,
+            y: py + CONFIG.PLAYER_HITBOX.offsetY - CONFIG.PLAYER_HITBOX.h / 2,
+            w: CONFIG.PLAYER_HITBOX.w,
+            h: CONFIG.PLAYER_HITBOX.h,
+        };
+    }
+    function rectsOverlap(a, b) {
+        return a.x < b.x + b.w && a.x + a.w > b.x &&
+               a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+    function canMove(nx, ny) {
+        const hb = playerHitbox(nx, ny);
+        for (const c of COLLIDERS) {
+            if (rectsOverlap(hb, c)) return false;
+        }
+        return true;
+    }
+
+    // ========== DETERMINE ANIMATION ==========
+    function getIdleAnim() {
+        switch (player.lastDirection) {
+            case 'down': return 'idle_down';
+            case 'up': return 'idle_up';
+            case 'diag_haut': return 'idle_diag_haut';
+            case 'diag_bas': return 'idle_diag_bas';
+            default: return 'idle'; // side
+        }
+    }
+
+    function getAnimState(raw) {
+        if (raw.dx === 0 && raw.dy === 0) return getIdleAnim();
+        if (raw.dy < 0 && raw.dx !== 0) return 'diag';       // up + horizontal
+        if (raw.dy > 0 && raw.dx !== 0) return 'diag_bas';   // down + horizontal
+        if (raw.dy > 0 && raw.dx === 0) return 'run_down';   // pure down
+        if (raw.dy < 0 && raw.dx === 0) return 'run_up';     // pure up
+        return 'run'; // pure horizontal
+    }
+
+    // ========== UPDATE ==========
+    function update(dt) {
+        const input = getInput();
+        const raw = getRawInput();
+        const speed = CONFIG.PLAYER_SPEED;
+        
+        player.moving = (input.dx !== 0 || input.dy !== 0);
+
+        // Track last direction for idle
+        if (player.moving) {
+            if (raw.dy > 0 && raw.dx === 0) player.lastDirection = 'down';
+            else if (raw.dy < 0 && raw.dx === 0) player.lastDirection = 'up';
+            else if (raw.dy < 0 && raw.dx !== 0) player.lastDirection = 'diag_haut';
+            else if (raw.dy > 0 && raw.dx !== 0) player.lastDirection = 'diag_bas';
+            else player.lastDirection = 'side';
+        }
+
+        // Animation state
+        const newAnim = getAnimState(raw);
+        if (newAnim !== player.currentAnim) {
+            player.currentAnim = newAnim;
+            player.frame = 0;
+            player.animTimer = 0;
+        }
+
+        if (player.moving) {
+            if (raw.dx < 0) player.facingLeft = true;
+            else if (raw.dx > 0) player.facingLeft = false;
+
+            const nx = player.x + input.dx * speed;
+            const ny = player.y + input.dy * speed;
+            if (canMove(nx, ny)) { player.x = nx; player.y = ny; }
+            else if (canMove(nx, player.y)) { player.x = nx; }
+            else if (canMove(player.x, ny)) { player.y = ny; }
+
+            player.x = Math.max(20, Math.min(CONFIG.MAP_W - 20, player.x));
+            player.y = Math.max(230 * S + 20, Math.min(CONFIG.MAP_H - 20, player.y));
+
+            // Faster animation when running (horizontal or diagonal)
+            const isRunning = player.currentAnim === 'run' || player.currentAnim === 'diag' || player.currentAnim === 'diag_bas' || player.currentAnim === 'run_down' || player.currentAnim === 'run_up';
+            const runMultiplier = isRunning ? 2.5 : 1.5;
+            player.animTimer += CONFIG.ANIM_SPEED * runMultiplier;
+        } else {
+            // Idle at 9 FPS
+            player.animTimer += 9 / 60;
+        }
+
+        if (player.animTimer >= 1) {
+            player.animTimer = 0;
+            player.frame = (player.frame + 1) % ANIM_FRAMES[player.currentAnim];
+        }
+
+        camera.x += (player.x - camera.x) * CONFIG.CAMERA_LERP;
+        camera.y += (player.y - camera.y) * CONFIG.CAMERA_LERP;
+
+        // Update NPCs
+        for (const npc of npcs) {
+            if (!npc.patrol) {
+                // Simple idle NPC
+                npc.animTimer += npc.fps / 60;
+                if (npc.animTimer >= 1) {
+                    npc.animTimer = 0;
+                    npc.frame = (npc.frame + 1) % npc.totalFrames;
+                }
+                continue;
+            }
+
+            // Patrol NPC
+            const target = npc.patrol[npc.patrolIndex];
+
+            if (npc.state === 'idle') {
+                // Waiting at waypoint
+                npc.currentSprite = npc.sprites.idle;
+                npc.totalFrames = npc.idleFrames;
+                npc.waitTimer--;
+                if (npc.waitTimer <= 0) {
+                    npc.state = 'walking';
+                    npc.patrolIndex = (npc.patrolIndex + 1) % npc.patrol.length;
+                    npc.frame = 0;
+                    npc.animTimer = 0;
+                }
+            } else {
+                // Walking toward target waypoint
+                const dx = target.x - npc.x;
+                const dy = target.y - npc.y;
+                const dist = Math.sqrt(dx * dx + dy * dy);
+
+                if (dist < npc.speed) {
+                    // Arrived at waypoint
+                    npc.x = target.x;
+                    npc.y = target.y;
+                    if (target.wait) {
+                        npc.state = 'idle';
+                        npc.waitTimer = target.wait;
+                        npc.frame = 0;
+                        npc.animTimer = 0;
+                    } else {
+                        npc.patrolIndex = (npc.patrolIndex + 1) % npc.patrol.length;
+                    }
+                } else {
+                    // Move toward target
+                    const nx = npc.x + (dx / dist) * npc.speed;
+                    const ny = npc.y + (dy / dist) * npc.speed;
+
+                    // Collision check for NPC
+                    const hb = {
+                        x: nx - npc.hitbox.w / 2,
+                        y: ny + npc.hitbox.offsetY - npc.hitbox.h / 2,
+                        w: npc.hitbox.w,
+                        h: npc.hitbox.h,
+                    };
+                    let blocked = false;
+                    for (const c of COLLIDERS) {
+                        if (rectsOverlap(hb, c)) { blocked = true; break; }
+                    }
+                    if (!blocked) {
+                        npc.x = nx;
+                        npc.y = ny;
+                    } else {
+                        // Skip to next waypoint if stuck
+                        npc.patrolIndex = (npc.patrolIndex + 1) % npc.patrol.length;
+                    }
+
+                    // Choose walk sprite based on direction
+                    const absDx = Math.abs(dx);
+                    const absDy = Math.abs(dy);
+                    if (absDy > absDx) {
+                        npc.currentSprite = dy > 0 ? npc.sprites.walk_down : npc.sprites.walk_up;
+                    } else {
+                        npc.currentSprite = npc.sprites.walk_h;
+                        npc.facingLeft = dx < 0;
+                    }
+                    npc.totalFrames = npc.walkFrames;
+                }
+            }
+
+            // Animate
+            npc.animTimer += npc.fps / 60;
+            if (npc.animTimer >= 1) {
+                npc.animTimer = 0;
+                npc.frame = (npc.frame + 1) % npc.totalFrames;
+            }
+
+            // Vigilance: check if player is in front AND close
+            if (npc.vigilanceRadius) {
+                const vdx = player.x - npc.x;
+                const vdy = player.y - npc.y;
+                const vdist = Math.sqrt(vdx * vdx + vdy * vdy);
+
+                let inFront = false;
+                if (vdist < npc.vigilanceRadius) {
+                    const sprite = npc.currentSprite || '';
+                    if (sprite.includes('walk_up') || sprite.includes('idle') && false) {
+                        inFront = vdy < 0;
+                    } else if (sprite.includes('walk_down')) {
+                        inFront = vdy > 0;
+                    } else {
+                        // Horizontal walk or idle: check based on facingLeft
+                        inFront = npc.facingLeft ? vdx < 0 : vdx > 0;
+                    }
+                }
+
+                npc.vigilance = (vdist < npc.vigilanceRadius && inFront) ? 'alert' : 'calm';
+            }
+        }
+
+        // ========== ITEMS ==========
+        // Pickup: check if player is near a world item
+        for (const item of worldItems) {
+            if (item.picked) continue;
+            const dx = player.x - item.x;
+            const dy = player.y - item.y;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            if (dist < 45) {
+                item.picked = true;
+                inventory.item = item.id;
+                inventory.showAnim = 0;
+                inventory.showAnimActive = true;
+            }
+        }
+
+        // Inventory slide-up animation
+        if (inventory.showAnimActive) {
+            inventory.showAnim += 0.04;
+            if (inventory.showAnim >= 1) {
+                inventory.showAnim = 1;
+                inventory.showAnimActive = false;
+            }
+        }
+
+        // Throw with A key or gamepad A (on press, not hold)
+        const aPressed = (keys['KeyA'] && !keys['_prevA']) || (gamepad.a && !gamepad.aPrev);
+        keys['_prevA'] = keys['KeyA'];
+
+        if (aPressed && inventory.item) {
+            // Determine throw direction based on player facing
+            let throwDx = 0, throwDy = 0;
+            const ld = player.lastDirection;
+            if (ld === 'down') { throwDy = 1; }
+            else if (ld === 'up') { throwDy = -1; }
+            else if (ld === 'diag_haut') {
+                throwDx = player.facingLeft ? -1 : 1;
+                throwDy = -1;
+            } else if (ld === 'diag_bas') {
+                throwDx = player.facingLeft ? -1 : 1;
+                throwDy = 1;
+            } else {
+                throwDx = player.facingLeft ? -1 : 1;
+            }
+            // Normalize diagonal
+            if (throwDx !== 0 && throwDy !== 0) {
+                const inv = 1 / Math.SQRT2;
+                throwDx *= inv;
+                throwDy *= inv;
+            }
+
+            // Spawn item a bit in front of player
+            let spawnX = player.x + throwDx * 20;
+            let spawnY = player.y + throwDy * 20;
+            // Make sure spawn point is not inside a collider
+            const spawnHb = { x: spawnX - 12, y: spawnY - 6, w: 24, h: 12 };
+            let spawnBlocked = false;
+            for (const c of COLLIDERS) {
+                if (rectsOverlap(spawnHb, c)) { spawnBlocked = true; break; }
+            }
+            if (spawnBlocked) {
+                // Fall back to player position
+                spawnX = player.x;
+                spawnY = player.y;
+            }
+
+            thrownItems.push({
+                id: inventory.item,
+                sprite: 'item_voiture',
+                x: spawnX,
+                y: spawnY,
+                dx: throwDx * 7,
+                dy: throwDy * 7,
+                life: 45,
+                size: 38,
+                sliding: true,
+            });
+            inventory.item = null;
+            inventory.showAnim = 0;
+            inventory.showAnimActive = false;
+        }
+
+        // Update thrown items
+        for (let i = thrownItems.length - 1; i >= 0; i--) {
+            const t = thrownItems[i];
+            if (t.sliding) {
+                // Step-by-step collision (check each pixel along path)
+                const speed = Math.sqrt(t.dx * t.dx + t.dy * t.dy);
+                const steps = Math.max(1, Math.ceil(speed));
+                const stepDx = t.dx / steps;
+                const stepDy = t.dy / steps;
+                let hitWall = false;
+
+                for (let s = 0; s < steps; s++) {
+                    const nx = t.x + stepDx;
+                    const ny = t.y + stepDy;
+                    // Full item hitbox (covers entire visual area)
+                    const itemHb = { x: nx - 15, y: ny - 30, w: 30, h: 35 };
+                    let blocked = false;
+                    for (const c of COLLIDERS) {
+                        if (rectsOverlap(itemHb, c)) { blocked = true; break; }
+                    }
+                    if (blocked) {
+                        hitWall = true;
+                        break;
+                    }
+                    t.x = nx;
+                    t.y = ny;
+                }
+
+                if (hitWall) {
+                    // Push item back a bit so it's clearly accessible
+                    const pushBack = 5;
+                    if (Math.abs(t.dx) > Math.abs(t.dy)) {
+                        t.x -= Math.sign(t.dx) * pushBack;
+                    } else {
+                        t.y -= Math.sign(t.dy) * pushBack;
+                    }
+                    t.sliding = false;
+                    worldItems.push({
+                        id: t.id, sprite: t.sprite,
+                        x: t.x, y: t.y, size: t.size, picked: false,
+                    });
+                    thrownItems.splice(i, 1);
+                    continue;
+                }
+
+                t.life--;
+                t.dx *= 0.94;
+                t.dy *= 0.94;
+                if (t.life <= 0) {
+                    t.sliding = false;
+                    worldItems.push({
+                        id: t.id, sprite: t.sprite,
+                        x: t.x, y: t.y, size: t.size, picked: false,
+                    });
+                    thrownItems.splice(i, 1);
+                }
+            }
+        }
+    }
+
+    // ========== RENDER ==========
+    function render() {
+        const cw = canvas.width;
+        const ch = canvas.height;
+        const zoom = CONFIG.CAMERA_ZOOM;
+
+        ctx.clearRect(0, 0, cw, ch);
+        ctx.save();
+
+        const viewW = cw / zoom;
+        const viewH = ch / zoom;
+        let camX = Math.max(viewW / 2, Math.min(CONFIG.MAP_W - viewW / 2, camera.x));
+        let camY = Math.max(viewH / 2, Math.min(CONFIG.MAP_H - viewH / 2, camera.y));
+
+        ctx.scale(zoom, zoom);
+        ctx.translate(-camX + viewW / 2, -camY + viewH / 2);
+
+        // Map
+        ctx.drawImage(images.map, 0, 0, CONFIG.MAP_W, CONFIG.MAP_H);
+
+        // ========== RENDER ALL ENTITIES (Y-sorted) ==========
+        // Build list of all entities to render
+        const entities = [];
+
+        // Player entity
+        entities.push({
+            type: 'player',
+            y: player.y,
+            x: player.x,
+        });
+
+        // NPC entities
+        for (const npc of npcs) {
+            entities.push({
+                type: 'npc',
+                y: npc.y,
+                x: npc.x,
+                npc: npc,
+            });
+        }
+
+        // World items (not picked up)
+        for (const item of worldItems) {
+            if (item.picked) continue;
+            entities.push({
+                type: 'world_item',
+                y: item.y,
+                x: item.x,
+                item: item,
+            });
+        }
+
+        // Thrown items
+        for (const t of thrownItems) {
+            entities.push({
+                type: 'thrown_item',
+                y: t.y,
+                x: t.x,
+                thrown: t,
+            });
+        }
+
+        // Sort by Y (feet position) — lower Y drawn first (behind)
+        entities.sort((a, b) => a.y - b.y);
+
+        // Render each entity
+        for (const ent of entities) {
+            if (ent.type === 'player') {
+                // Shadow
+                ctx.save();
+                ctx.globalAlpha = 0.25;
+                ctx.fillStyle = '#000';
+                ctx.beginPath();
+                ctx.ellipse(player.x, player.y + 5, P_RENDER_W * 0.35, 4, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+
+                // Sprite
+                const spriteImg = images[player.currentAnim];
+                const col = player.frame % CONFIG.SPRITE_COLS;
+                const row = Math.floor(player.frame / CONFIG.SPRITE_COLS);
+                const srcX = col * CONFIG.SPRITE_CELL_W;
+                const srcY = row * CONFIG.SPRITE_CELL_H;
+
+                ctx.save();
+                ctx.translate(player.x, player.y);
+                const noFlip = player.currentAnim === 'idle_down' || player.currentAnim === 'idle_up' || player.currentAnim === 'run_down' || player.currentAnim === 'run_up';
+                if (!noFlip && player.facingLeft) {
+                    ctx.scale(-1, 1);
+                }
+                ctx.drawImage(
+                    spriteImg,
+                    srcX, srcY, CONFIG.SPRITE_CELL_W, CONFIG.SPRITE_CELL_H,
+                    -P_RENDER_W / 2, -P_RENDER_H + 12,
+                    P_RENDER_W, P_RENDER_H
+                );
+                ctx.restore();
+
+            } else if (ent.type === 'npc') {
+                const npc = ent.npc;
+                const npcImg = images[npc.currentSprite || npc.sprites?.idle || npc.sprite];
+                if (!npcImg) continue;
+                const nCol = npc.frame % npc.cols;
+                const nRow = Math.floor(npc.frame / npc.cols);
+                const nSrcX = nCol * npc.cellW;
+                const nSrcY = nRow * npc.cellH;
+                const nRW = npc.cellW * npc.scale;
+                const nRH = npc.cellH * npc.scale;
+
+                // Shadow (aligned with feet)
+                const oY = npc.offsetY || 12;
+                ctx.save();
+                ctx.globalAlpha = 0.2;
+                ctx.fillStyle = '#000';
+                ctx.beginPath();
+                ctx.ellipse(npc.x, npc.y + oY, nRW * 0.3, 5, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+
+                // Sprite
+                ctx.save();
+                ctx.translate(npc.x, npc.y);
+                const npcNoFlip = npc.currentSprite && (npc.currentSprite.includes('walk_down') || npc.currentSprite.includes('walk_up'));
+                if (!npcNoFlip && npc.facingLeft) {
+                    ctx.scale(-1, 1);
+                }
+                ctx.drawImage(
+                    npcImg,
+                    nSrcX, nSrcY, npc.cellW, npc.cellH,
+                    -nRW / 2, -nRH + oY,
+                    nRW, nRH
+                );
+                ctx.restore();
+            } else if (ent.type === 'world_item') {
+                const item = ent.item;
+                const itemImg = images[item.sprite];
+                if (!itemImg) continue;
+                const s = item.size;
+                // Shadow
+                ctx.save();
+                ctx.globalAlpha = 0.2;
+                ctx.fillStyle = '#000';
+                ctx.beginPath();
+                ctx.ellipse(item.x, item.y + 5, s * 0.3, 4, 0, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+                // Item sprite (no floating)
+                ctx.drawImage(itemImg, item.x - s / 2, item.y - s + 10, s, s);
+
+            } else if (ent.type === 'thrown_item') {
+                const t = ent.thrown;
+                const tImg = images[t.sprite];
+                if (!tImg) continue;
+                ctx.drawImage(tImg, t.x - t.size / 2, t.y - t.size / 2, t.size, t.size);
+            }
+        }
+
+        // ========== VIGILANCE DOTS (world space, above NPC heads) ==========
+        for (const npc of npcs) {
+            if (!npc.vigilanceRadius) continue;
+            const nRH = npc.cellH * npc.scale;
+            const oY = npc.offsetY || 12;
+            const dotColor = npc.vigilance === 'alert' ? '#FFD700' : '#1a3a8a';
+            const dotX = npc.x;
+            const dotY = npc.y - nRH + oY - 10;
+
+            ctx.save();
+            ctx.fillStyle = dotColor;
+            ctx.shadowColor = dotColor;
+            ctx.shadowBlur = 6;
+            ctx.beginPath();
+            ctx.arc(dotX, dotY, 3.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+        }
+
+        // DEBUG (uncomment to debug)
+        /*
+        ctx.save();
+        ctx.strokeStyle = 'rgba(255,0,0,0.5)';
+        ctx.lineWidth = 1;
+        for (const c of COLLIDERS) ctx.strokeRect(c.x, c.y, c.w, c.h);
+        const hb = playerHitbox(player.x, player.y);
+        ctx.strokeStyle = 'rgba(0,255,0,0.8)';
+        ctx.strokeRect(hb.x, hb.y, hb.w, hb.h);
+        ctx.restore();
+        */
+
+        ctx.restore();
+
+        // ========== OFF-SCREEN NPC INDICATORS ==========
+        for (const npc of npcs) {
+            if (!npc.vigilanceRadius) continue;
+            const dotColor = npc.vigilance === 'alert' ? '#FFD700' : '#1a3a8a';
+
+            // Convert NPC world pos to screen pos
+            const screenX = (npc.x - camX + viewW / 2) * zoom;
+            const screenY = (npc.y - camY + viewH / 2) * zoom;
+
+            const margin = 20;
+            const hudBottom = ch - 80 - 20; // above HUD bar
+            const isOffScreen = screenX < -margin || screenX > cw + margin ||
+                                screenY < -margin || screenY > hudBottom + margin;
+
+            if (isOffScreen) {
+                // Clamp to screen edges, Y stops above HUD bar
+                const clampX = Math.max(margin, Math.min(cw - margin, screenX));
+                const clampY = Math.max(margin, Math.min(hudBottom, screenY));
+
+                ctx.save();
+                // Outer glow
+                ctx.fillStyle = dotColor;
+                ctx.shadowColor = dotColor;
+                ctx.shadowBlur = 15;
+                ctx.beginPath();
+                ctx.arc(clampX, clampY, 14, 0, Math.PI * 2);
+                ctx.fill();
+                // Inner dot
+                ctx.shadowBlur = 0;
+                ctx.fillStyle = '#fff';
+                ctx.beginPath();
+                ctx.arc(clampX, clampY, 5, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.restore();
+            }
+        }
+
+        // ========== HUD BAR ==========
+        const hudH = 80;
+        const hudY = ch - hudH;
+
+        // Purple bar background
+        ctx.fillStyle = '#2a0845';
+        ctx.fillRect(0, hudY, cw, hudH);
+        // Gold top border
+        ctx.fillStyle = '#c8a800';
+        ctx.fillRect(0, hudY, cw, 5);
+
+        ctx.imageSmoothingEnabled = false;
+
+        // Titeuf head (left side)
+        const headSize = 190;
+        const headX = 8;
+        const headY = hudY + (hudH - headSize) / 2 - 60;
+        ctx.drawImage(images.hud_tete, headX, headY, headSize, headSize);
+
+        // 3 stars (point de vie)
+        const starSize = 96;
+        const starStartX = headX + headSize + 16;
+        const starY = hudY + (hudH - starSize) / 2 + 4;
+        for (let i = 0; i < 3; i++) {
+            ctx.drawImage(images.hud_vie, starStartX + i * (starSize + 8), starY, starSize, starSize);
+        }
+
+        // Trophy + score (right area)
+        const coupeSize = 56;
+        const coupeX = cw * 0.65;
+        const coupeY = hudY + (hudH - coupeSize) / 2 + 4;
+        // Score text (left of trophy)
+        ctx.fillStyle = '#FFD700';
+        ctx.font = 'bold 44px "Comic Sans MS", cursive';
+        ctx.textAlign = 'right';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('0', coupeX - 10, hudY + hudH / 2 + 4);
+        // Trophy
+        ctx.drawImage(images.hud_coupe, coupeX, coupeY, coupeSize, coupeSize);
+
+        // ========== INVENTORY ICON (bottom right, above HUD bar) ==========
+        if (inventory.item || inventory.showAnimActive) {
+            const invSize = 52;
+            const invX = cw - invSize - 20;
+            // Slide from below HUD bar to above it
+            const targetY = hudY - invSize - 8;
+            const startY = ch + invSize;
+            const t = inventory.showAnim;
+            // Ease out
+            const eased = 1 - Math.pow(1 - t, 3);
+            const invY = startY + (targetY - startY) * eased;
+
+            // Background circle
+            ctx.save();
+            ctx.fillStyle = 'rgba(42, 8, 69, 0.8)';
+            ctx.strokeStyle = '#c8a800';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            ctx.arc(invX + invSize / 2, invY + invSize / 2, invSize / 2 + 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+            ctx.restore();
+
+            // Item icon
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(images.item_voiture, invX, invY, invSize, invSize);
+        }
+    }
+
+    // ========== RESIZE ==========
+    function resize() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+        ctx.imageSmoothingEnabled = false;
+    }
+    window.addEventListener('resize', resize);
+
+    // ========== GAME LOOP ==========
+    const FRAME_TIME = 1000 / 60;
+    let accumulator = 0;
+
+    function gameLoop(timestamp) {
+        if (!lastTime) lastTime = timestamp;
+        const elapsed = timestamp - lastTime;
+        lastTime = timestamp;
+        accumulator += elapsed;
+        while (accumulator >= FRAME_TIME) {
+            update(FRAME_TIME);
+            accumulator -= FRAME_TIME;
+        }
+        render();
+        requestAnimationFrame(gameLoop);
+    }
+
+    async function init() {
+        resize();
+        await loadImages();
+        requestAnimationFrame(gameLoop);
+    }
+
+    init();
+})();
+</script>
+</body>
+</html>
